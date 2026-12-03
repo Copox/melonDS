@@ -1,0 +1,104 @@
+name: Windows (fork build)
+
+# Fork-only build workflow, for the soft-patch (Patch_engine) branch.
+#
+# The upstream workflows (build-windows.yml, build-ubuntu.yml, build-macos.yml,
+# build-bsd.yml) only run on pushes to "master"/"ci/*" or on pull requests, so
+# they have no "Run workflow" button and they never run for this branch.
+#
+# This workflow:
+#   * runs automatically on every push to "Patch_engine", and
+#   * can be started by hand from the Actions tab (Run workflow),
+#     picking the branch and the architecture.
+#
+# The built binary is uploaded as the "melonDS-windows-<arch>" artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Which build to produce"
+        required: true
+        default: x86_64
+        type: choice
+        options:
+          - x86_64
+          - arm64
+          - both
+  push:
+    branches:
+      - Patch_engine
+
+env:
+  MELONDS_GIT_BRANCH: ${{ github.ref }}
+  MELONDS_GIT_HASH: ${{ github.sha }}
+  MELONDS_BUILD_PROVIDER: GitHub Actions
+
+jobs:
+  build:
+    name: windows-${{ matrix.arch }}
+    runs-on: ${{ matrix.image }}
+    if: ${{ (github.event_name == 'push' && matrix.arch == 'x86_64') || (github.event_name == 'workflow_dispatch' && (inputs.arch == 'both' || inputs.arch == matrix.arch)) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            image: windows-2022
+          - arch: arm64
+            image: windows-11-arm
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v6
+
+      - name: Show what is being built
+        shell: bash
+        run: |
+          echo "ref:    ${{ github.ref }}"
+          echo "commit: ${{ github.sha }}"
+          echo "arch:   ${{ matrix.arch }}"
+
+      - name: Verify the soft-patch engine is present
+        shell: bash
+        run: |
+          set -e
+          for f in src/Patch/PatchFormat.h src/Patch/PatchEngine.cpp src/Patch/Ips.cpp src/Patch/Bps.cpp src/Patch/Ups.cpp; do
+            test -f "$f" || { echo "missing: $f (wrong branch?)"; exit 1; }
+          done
+          grep -q "Patch/PatchEngine.h" src/frontend/qt_sdl/EmuInstance.cpp
+          echo "soft-patch sources OK"
+
+      - name: Restore vcpkg cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: vcpkg-${{ matrix.arch }}-windows-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ matrix.arch }}-windows-
+
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgJsonGlob: vcpkg.json
+
+      - name: Build
+        uses: lukka/run-cmake@v10
+        with:
+          configurePreset: release-windows-${{ matrix.arch }}
+          configurePresetAdditionalArgs: "['-DENABLE_DEBUG_DEPS=OFF', '-DMELONDS_EMBED_BUILD_INFO=ON']"
+          buildPreset: release-windows-${{ matrix.arch }}
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: melonDS-windows-${{ matrix.arch }}
+          path: .\build\release-windows-${{ matrix.arch }}\melonDS.exe
+          if-no-files-found: error
+
+      - name: Save vcpkg cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: vcpkg-${{ matrix.arch }}-windows-${{ hashFiles('vcpkg.json') }}
