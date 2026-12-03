@@ -207,6 +207,7 @@ private:
     void customizeFirmware(melonDS::Firmware& firmware, bool overridesettings) noexcept;
 
     bool loadROMData(const QStringList& filepath, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen, std::string& basepath, std::string& romname) noexcept;
+    void applyAutoRomPatch(const QStringList& filepath, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen);
     QString getSavErrorString(std::string& filepath, bool gba);
     bool loadROM(QStringList filepath, bool reset, QString& errorstr);
     void ejectCart();
