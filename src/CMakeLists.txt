@@ -74,6 +74,13 @@ add_library(core STATIC
     NDSCart/CartHomebrew.cpp
     NDSCart/CartR4.cpp
 
+    Patch/PatchFormat.h
+    Patch/PatchEngine.h
+    Patch/PatchEngine.cpp
+    Patch/Ips.cpp
+    Patch/Bps.cpp
+    Patch/Ups.cpp
+
     fatfs/ff.c
     fatfs/ffsystem.c
     fatfs/ffunicode.c
