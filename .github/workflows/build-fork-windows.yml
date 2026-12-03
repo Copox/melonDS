@@ -1,30 +1,22 @@
 name: Windows (fork build)
 
-# Fork-only build workflow, for the soft-patch (Patch_engine) branch.
+# Fork-only build workflow for the soft-patch (Patch_engine) branch.
 #
-# The upstream workflows (build-windows.yml, build-ubuntu.yml, build-macos.yml,
-# build-bsd.yml) only run on pushes to "master"/"ci/*" or on pull requests, so
-# they have no "Run workflow" button and they never run for this branch.
+# Why this file exists: the upstream workflows (build-windows.yml,
+# build-ubuntu.yml, build-macos.yml, build-bsd.yml) only run on pushes to
+# "master"/"ci/*" or on pull requests, so they never run for this branch and
+# they have no "Run workflow" button.
 #
-# This workflow:
-#   * runs automatically on every push to "Patch_engine", and
-#   * can be started by hand from the Actions tab (Run workflow),
-#     picking the branch and the architecture.
+# This workflow runs on every push to "Patch_engine" and can also be started
+# by hand from the Actions tab. It builds the same way the upstream Windows
+# job does (vcpkg + CMake presets, static build, single melonDS.exe).
 #
-# The built binary is uploaded as the "melonDS-windows-<arch>" artifact.
+# Kept deliberately plain: no matrix and no expressions in "runs-on", because
+# a job-level "if" cannot use the matrix context. ARM64 is available below as
+# a commented-out job; uncomment if you need it.
 
 on:
   workflow_dispatch:
-    inputs:
-      arch:
-        description: "Which build to produce"
-        required: true
-        default: x86_64
-        type: choice
-        options:
-          - x86_64
-          - arm64
-          - both
   push:
     branches:
       - Patch_engine
@@ -35,18 +27,9 @@ env:
   MELONDS_BUILD_PROVIDER: GitHub Actions
 
 jobs:
-  build:
-    name: windows-${{ matrix.arch }}
-    runs-on: ${{ matrix.image }}
-    if: ${{ (github.event_name == 'push' && matrix.arch == 'x86_64') || (github.event_name == 'workflow_dispatch' && (inputs.arch == 'both' || inputs.arch == matrix.arch)) }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            image: windows-2022
-          - arch: arm64
-            image: windows-11-arm
+  windows-x86_64:
+    name: windows-x86_64
+    runs-on: windows-2022
     env:
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
     steps:
@@ -58,7 +41,6 @@ jobs:
         run: |
           echo "ref:    ${{ github.ref }}"
           echo "commit: ${{ github.sha }}"
-          echo "arch:   ${{ matrix.arch }}"
 
       - name: Verify the soft-patch engine is present
         shell: bash
@@ -74,8 +56,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/vcpkg_cache
-          key: vcpkg-${{ matrix.arch }}-windows-${{ hashFiles('vcpkg.json') }}
-          restore-keys: vcpkg-${{ matrix.arch }}-windows-
+          key: vcpkg-x86_64-windows-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-x86_64-windows-
 
       - name: Set up vcpkg
         uses: lukka/run-vcpkg@v11
@@ -85,15 +67,15 @@ jobs:
       - name: Build
         uses: lukka/run-cmake@v10
         with:
-          configurePreset: release-windows-${{ matrix.arch }}
+          configurePreset: release-windows-x86_64
           configurePresetAdditionalArgs: "['-DENABLE_DEBUG_DEPS=OFF', '-DMELONDS_EMBED_BUILD_INFO=ON']"
-          buildPreset: release-windows-${{ matrix.arch }}
+          buildPreset: release-windows-x86_64
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
-          name: melonDS-windows-${{ matrix.arch }}
-          path: .\build\release-windows-${{ matrix.arch }}\melonDS.exe
+          name: melonDS-windows-x86_64
+          path: .\build\release-windows-x86_64\melonDS.exe
           if-no-files-found: error
 
       - name: Save vcpkg cache
@@ -101,4 +83,36 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/vcpkg_cache
-          key: vcpkg-${{ matrix.arch }}-windows-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-x86_64-windows-${{ hashFiles('vcpkg.json') }}
+
+  # Optional: Windows on ARM64. Uncomment the whole job to build it too.
+  #
+  # windows-arm64:
+  #   name: windows-arm64
+  #   runs-on: windows-11-arm
+  #   env:
+  #     VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
+  #   steps:
+  #     - uses: actions/checkout@v6
+  #     - name: Restore vcpkg cache
+  #       uses: actions/cache/restore@v4
+  #       with:
+  #         path: ${{ github.workspace }}/vcpkg_cache
+  #         key: vcpkg-arm64-windows-${{ hashFiles('vcpkg.json') }}
+  #         restore-keys: vcpkg-arm64-windows-
+  #     - name: Set up vcpkg
+  #       uses: lukka/run-vcpkg@v11
+  #       with:
+  #         vcpkgJsonGlob: vcpkg.json
+  #     - name: Build
+  #       uses: lukka/run-cmake@v10
+  #       with:
+  #         configurePreset: release-windows-arm64
+  #         configurePresetAdditionalArgs: "['-DENABLE_DEBUG_DEPS=OFF', '-DMELONDS_EMBED_BUILD_INFO=ON']"
+  #         buildPreset: release-windows-arm64
+  #     - name: Upload binary
+  #       uses: actions/upload-artifact@v7
+  #       with:
+  #         name: melonDS-windows-arm64
+  #         path: .\build\release-windows-arm64\melonDS.exe
+  #         if-no-files-found: error
