@@ -26,6 +26,7 @@
 #include <tuple>
 #include <string>
 #include <utility>
+#include <vector>
 #include <fstream>
 
 #include <QDateTime>
@@ -46,6 +47,8 @@
 #include "RTC.h"
 #include "DSi_I2C.h"
 #include "FreeBIOS.h"
+#include "CRC32.h"
+#include "Patch/PatchEngine.h"
 #include "main.h"
 
 #include "NDSCart/CartSD.h"
@@ -1861,6 +1864,140 @@ QString EmuInstance::getSavErrorString(std::string& filepath, bool gba)
     return QString::fromStdString(err1);
 }
 
+// Reads a patch file into memory.
+// @returns false if the file cannot be read, or is too large to be a patch.
+static bool ReadRomPatchFile(const std::string& path, std::unique_ptr<u8[]>& data, u32& len)
+{
+    FileHandle* f = OpenFile(path, FileMode::Read);
+    if (!f) return false;
+
+    u64 filelen = FileLength(f);
+    if (filelen == 0 || filelen > Patch::MaxPatchLength)
+    {
+        CloseFile(f);
+        return false;
+    }
+
+    auto buf = std::make_unique<u8[]>((size_t)filelen);
+
+    FileRewind(f);
+    u64 numread = FileRead(buf.get(), filelen, 1, f);
+    CloseFile(f);
+
+    if (numread != 1)
+        return false;
+
+    data = std::move(buf);
+    len = (u32)filelen;
+    return true;
+}
+
+// Looks for a patch next to the ROM, named after it, and applies the first
+// one that is found and valid. Failing to apply a patch is not fatal: the
+// problem is logged and the ROM is loaded unpatched.
+//
+// Two naming conventions are accepted: "<rom file name>.<ext>", which is what
+// RetroArch produces, and "<rom base name>.<ext>", which is what mGBA
+// produces. Formats are tried in the order BPS, UPS, IPS, IPS32, so that the
+// formats carrying a checksum get the first chance: a patch meant for another
+// ROM is rejected up front instead of being applied silently.
+//
+// The patched data is always a fresh buffer, so the engine can use memcpy.
+// An in-place re-patch of a live cart would need memmove in the engine.
+void EmuInstance::applyAutoRomPatch(const QStringList& filepath, std::unique_ptr<u8[]>& filedata, u32& filelen)
+{
+    // An empty baseROMDir is legitimate: the ROM was given as a bare file
+    // name, so patches are looked for next to it in the working directory.
+    if (baseROMName.empty() || filedata == nullptr || filelen == 0)
+        return;
+
+    static const char* const suffixList[] = { ".bps", ".ups", ".ips", ".ips32" };
+
+    // (directory, file name) pairs to try, in order of preference.
+    std::vector<std::pair<std::string, std::string>> candidates;
+    candidates.emplace_back(baseROMDir, baseROMName);
+
+    size_t romDot = baseROMName.rfind('.');
+    if (romDot != std::string::npos && romDot > 0)
+    {
+        std::string baseName = baseROMName.substr(0, romDot);
+        if (baseName != baseROMName)
+            candidates.emplace_back(baseROMDir, baseName);
+    }
+
+    // For a ROM inside an archive, patches are also looked for under the
+    // archive's own name, which is how RetroArch files them.
+    if (filepath.count() == 2)
+    {
+        std::string archive = filepath.at(0).toStdString();
+        int sep = lastSep(archive);
+
+        std::string dir = (sep != -1) ? archive.substr(0, sep) : "";
+        std::string name = (sep != -1) ? archive.substr(sep + 1) : archive;
+
+        size_t archiveDot = name.rfind('.');
+        if (archiveDot != std::string::npos && archiveDot > 0)
+            name.resize(archiveDot);
+
+        if (!name.empty())
+            candidates.emplace_back(dir, name);
+    }
+
+    for (const char* suffix : suffixList)
+    {
+        for (auto& candidate : candidates)
+        {
+            const std::string& dir = candidate.first;
+            const std::string& name = candidate.second;
+
+            std::string path = dir;
+            if (!path.empty())
+                path += '/';
+            path += name;
+            path += suffix;
+
+            if (!FileExists(path))
+                continue;
+
+            std::unique_ptr<u8[]> patchdata = nullptr;
+            u32 patchlen = 0;
+            if (!ReadRomPatchFile(path, patchdata, patchlen))
+            {
+                Log(LogLevel::Warn, "[Patch] cannot read \"%s\", skipping\n", path.c_str());
+                continue;
+            }
+
+            Patch::Format fmt = Patch::Detect(patchdata.get(), patchlen);
+            if (fmt == Patch::Format::None)
+            {
+                Log(LogLevel::Warn, "[Patch] \"%s\" is not a supported patch, skipping\n", path.c_str());
+                continue;
+            }
+
+            Patch::Result patched = Patch::Apply(fmt, filedata.get(), filelen, patchdata.get(), patchlen);
+            if (!patched.IsOk())
+            {
+                Log(LogLevel::Error, "[Patch] \"%s\" was not applied: %s\n",
+                    path.c_str(), patched.Error.c_str());
+                osdAddMessage(0xFFA0A0, "Patch failed: %s%s", name.c_str(), suffix);
+                continue;
+            }
+
+            Log(LogLevel::Info, "[Patch] applied \"%s\" (%s): %u -> %u bytes, crc32 %08X\n",
+                path.c_str(), Patch::FormatName(fmt), filelen, patched.Length,
+                CRC32(patched.Data.get(), (int)patched.Length, 0));
+
+            filedata = std::move(patched.Data);
+            filelen = patched.Length;
+
+            osdAddMessage(0, "Patch applied: %s%s", name.c_str(), suffix);
+            return;
+        }
+    }
+
+    Log(LogLevel::Info, "[Patch] none\n");
+}
+
 bool EmuInstance::loadROM(QStringList filepath, bool reset, QString& errorstr)
 {
     unique_ptr<u8[]> filedata = nullptr;
@@ -1879,6 +2016,11 @@ bool EmuInstance::loadROM(QStringList filepath, bool reset, QString& errorstr)
     baseROMDir = basepath;
     baseROMName = romname;
     baseAssetName = romname.substr(0, romname.rfind('.'));
+
+    // Soft patching: apply a same-named .ips/.ips32/.bps/.ups patch sitting
+    // next to the ROM, before the cart is parsed. Purely in memory; the ROM
+    // file on disk is never touched.
+    applyAutoRomPatch(filepath, filedata, filelen);
 
     u32 savelen = 0;
     std::unique_ptr<u8[]> savedata = nullptr;
