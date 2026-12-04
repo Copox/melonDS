@@ -21,15 +21,15 @@
 
 #include <QDialog>
 #include <QString>
+#include <QTableWidget>
 
 #include <string>
 
-class QTableWidget;
-class QTableWidgetItem;
 class QLabel;
 class QCheckBox;
 class QPushButton;
 class QDialogButtonBox;
+class QDropEvent;
 
 class EmuInstance;
 
@@ -37,6 +37,21 @@ namespace melonDS
 {
 class RomPatchList;
 }
+
+/// Table view that reports when the user finished moving rows around.
+class PatchTableWidget : public QTableWidget
+{
+    Q_OBJECT
+
+public:
+    explicit PatchTableWidget(QWidget* parent) : QTableWidget(parent) {}
+
+signals:
+    void rowsDropped();
+
+protected:
+    void dropEvent(QDropEvent* event) override;
+};
 
 class RomPatchDialog : public QDialog
 {
@@ -60,42 +75,55 @@ protected:
 private slots:
     void onTableItemChanged(QTableWidgetItem* item);
     void onSelectionChanged();
+    void onRowsDropped();
     void onAddClicked();
     void onRemoveClicked();
-    void onUpClicked();
-    void onDownClicked();
+    void onEnableAllClicked();
+    void onDisableAllClicked();
     void onValidateClicked();
     void onScanClicked();
+    void onShowInFileManager();
+    void onEditPath();
+    void onContextMenu(const QPoint& pos);
+    void onLogToggled(bool checked);
 
 private:
     void buildUi();
-    void rebuildTable();
+    void rebuildTable(int selectRow = -1);
     void updateDetails();
     void updateButtons();
-    int currentRow() const;
+    void refreshStatusColumn();
+    int rowId(int row) const;
+    int selectedRow() const;
     bool saveList();
     std::string entryStoredPath(const QString& absolutePath) const;
     void appendEntry(const QString& absolutePath);
     bool validateChain(QString& report);
+    bool patchFileInfo(const std::string& path, melonDS::u32& size, melonDS::u32& crc) const;
+    QString entryFolder(const std::string& path) const;
 
     EmuInstance* emuInstance;
     melonDS::RomPatchList* patchList;
 
-    QTableWidget* table;
+    PatchTableWidget* table;
     QLabel* labelRom;
     QLabel* labelHint;
     QLabel* labelFile;
     QLabel* labelFormat;
     QLabel* labelCrcs;
     QCheckBox* chkStrict;
+    QCheckBox* chkLogToFile;
     QPushButton* btnAdd;
     QPushButton* btnRemove;
-    QPushButton* btnUp;
-    QPushButton* btnDown;
+    QPushButton* btnEnableAll;
+    QPushButton* btnDisableAll;
     QPushButton* btnValidate;
     QPushButton* btnScan;
     QDialogButtonBox* buttonBox;
     QPushButton* btnReload;
+
+    /// Set when the list was reloaded from disk because it changed underneath us.
+    bool reloadedFromDisk;
 
     bool updating;
 };
