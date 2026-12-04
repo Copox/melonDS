@@ -233,6 +233,21 @@ bool RomPatchList::Load()
             continue;
         }
 
+        if (SplitKeyword(line, "FILE", rest))
+        {
+            unsigned int size = 0;
+            unsigned int crc = 0;
+
+            if (current && sscanf(rest.c_str(), "%x %x", &size, &crc) == 2)
+            {
+                current->PatchSize = (u32)size;
+                current->PatchCrc32 = (u32)crc;
+                current->HasFileInfo = true;
+            }
+
+            continue;
+        }
+
         // Unknown keyword: ignore it, so newer files stay readable.
     }
 
@@ -270,6 +285,9 @@ bool RomPatchList::Save()
 
         if (entry.HasOutCrc)
             Platform::FileWriteFormatted(f, "OUTCRC 0x%08X\n", entry.OutCrc);
+
+        if (entry.HasFileInfo)
+            Platform::FileWriteFormatted(f, "FILE 0x%08X 0x%08X\n", entry.PatchSize, entry.PatchCrc32);
 
         Platform::FileWriteFormatted(f, "\n");
     }
