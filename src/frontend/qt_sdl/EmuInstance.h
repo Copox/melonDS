@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+#include <QDateTime>
+
 #include "Platform.h"
 #include "main.h"
 #include "NDS.h"
@@ -33,6 +35,27 @@
 #include "Config.h"
 #include "SaveManager.h"
 #include "RomPatchList.h"
+
+/// Summary of what happened while applying patches during the last ROM load.
+struct PatchLoadInfo
+{
+    /// "list" (a .mpl file was used), "auto" (same-named patch found) or "none".
+    QString Source;
+
+    /// Path of the .mpl file that was consulted, if any.
+    QString ListPath;
+
+    bool ListExists = false;
+    bool IdentityMismatch = false;
+    bool AutoDiscoverySkipped = false;
+
+    int TotalEntries = 0;
+    int EnabledEntries = 0;
+    int FailedEntries = 0;
+
+    /// "index. path: reason" for every entry that could not be applied.
+    QStringList Failures;
+};
 
 const int kMaxWindows = 4;
 
@@ -144,6 +167,19 @@ public:
     /// Patches that were applied while loading the current ROM.
     [[nodiscard]] const std::vector<melonDS::AppliedRomPatch>& getAppliedPatches() const noexcept { return appliedPatches; }
 
+    /// Summary of the last patch load (source, counts, failures).
+    [[nodiscard]] const PatchLoadInfo& getPatchLoadInfo() const noexcept { return patchInfo; }
+
+    /// Timestamp of the patch list file the emulator last read or wrote.
+    [[nodiscard]] const QDateTime& getPatchListTimestamp() const noexcept { return patchListTimestamp; }
+    void setPatchListTimestamp(const QDateTime& stamp) { patchListTimestamp = stamp; }
+
+    /// Human-readable diagnostics for the patch state (Help menu / bug reports).
+    QString buildPatchDiagnostics() const;
+
+    /// Turns writing log output to a file on or off, and remembers the setting.
+    void setLogToFileEnabled(bool enabled);
+
     /// CRC32 (as used by the cheat database) of the ROM header before patching.
     [[nodiscard]] melonDS::u32 getOriginalHeaderCrc32() const noexcept { return originalHeaderCrc32; }
     [[nodiscard]] bool hasOriginalHeaderCrc32() const noexcept { return originalCrcValid; }
@@ -243,6 +279,7 @@ private:
     bool applyRomPatches(const QStringList& filepath, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen, QString& errorstr);
     void applyAutoDiscoveredPatch(const QStringList& filepath, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen);
     bool applyPatchFile(const std::string& path, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen, melonDS::AppliedRomPatch& applied, QString& errorstr);
+    QString describePatchPathCandidates(const melonDS::RomPatchEntry& entry) const;
     QString getSavErrorString(std::string& filepath, bool gba);
     bool loadROM(QStringList filepath, bool reset, QString& errorstr);
     void ejectCart();
@@ -355,6 +392,8 @@ private:
     melonDS::u32 originalHeaderCrc32 = 0;
     bool originalCrcValid = false;
     melonDS::u32 originalROMLength = 0;
+    PatchLoadInfo patchInfo;
+    QDateTime patchListTimestamp;
 
     SDL_AudioDeviceID audioDevice;
     int audioFreq;
