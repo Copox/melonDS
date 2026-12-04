@@ -101,6 +101,19 @@ void ROMInfoDialog::populatePatchInfo()
                                   applied.back().DstLength, applied.back().DstCrc32);
     }
 
+    const PatchLoadInfo& info = emuInstance->getPatchLoadInfo();
+    text += QString("\n\nSource: %1  |  entries: %2 total / %3 enabled / %4 failed")
+                .arg(info.Source)
+                .arg(info.TotalEntries)
+                .arg(info.EnabledEntries)
+                .arg(info.FailedEntries);
+
+    if (info.IdentityMismatch)
+        text += "\nWarning: the patch list was written for a different ROM.";
+
+    if (!info.Failures.isEmpty())
+        text += "\n\nFailed entries:\n  " + info.Failures.join("\n  ");
+
     label->setText(text);
     layout->addWidget(label);
 
