@@ -44,6 +44,7 @@
 
 #include "main.h"
 #include "CheatsDialog.h"
+#include "RomPatchDialog.h"
 #include "DateTimeDialog.h"
 #include "EmuSettingsDialog.h"
 #include "InputConfig/InputConfigDialog.h"
@@ -398,6 +399,10 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
                 actSetupCheats->setMenuRole(QAction::NoRole);
                 connect(actSetupCheats, &QAction::triggered, this, &MainWindow::onSetupCheats);
 
+                actSetupRomPatches = menu->addAction("Setup ROM patches...");
+                actSetupRomPatches->setMenuRole(QAction::NoRole);
+                connect(actSetupRomPatches, &QAction::triggered, this, &MainWindow::onSetupRomPatches);
+
                 menu->addSeparator();
                 actROMInfo = menu->addAction("ROM info");
                 connect(actROMInfo, &QAction::triggered, this, &MainWindow::onROMInfo);
@@ -692,6 +697,7 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
 
         actEnableCheats->setEnabled(false);
         actSetupCheats->setEnabled(false);
+        actSetupRomPatches->setEnabled(false);
         actTitleManager->setEnabled(!globalCfg.GetString("DSi.NANDPath").empty());
 
         actEnableCheats->setChecked(localCfg.GetBool("EnableCheats"));
@@ -1300,6 +1306,7 @@ void MainWindow::updateCartInserted(bool gba)
             win->actImportSavefile->setEnabled(inserted);
             win->actEnableCheats->setEnabled(inserted);
             win->actSetupCheats->setEnabled(inserted);
+            win->actSetupRomPatches->setEnabled(inserted);
             win->actROMInfo->setEnabled(inserted);
             win->actRAMInfo->setEnabled(inserted);
         });
@@ -1719,6 +1726,33 @@ void MainWindow::onCheatsDialogFinished(int res)
     emuThread->emuUnpause();
 }
 
+void MainWindow::onSetupRomPatches()
+{
+    emuThread->emuPause();
+
+    RomPatchDialog* dlg = RomPatchDialog::openDlg(this);
+    connect(dlg, &RomPatchDialog::finished, this, &MainWindow::onRomPatchesDialogFinished);
+}
+
+void MainWindow::onRomPatchesDialogFinished(int res)
+{
+    const bool reload = RomPatchDialog::needsReload;
+    RomPatchDialog::needsReload = false;
+
+    if (reload)
+    {
+        QString errorstr;
+        if (!emuThread->reloadROM(errorstr))
+        {
+            emuThread->emuUnpause();
+            QMessageBox::critical(this, "melonDS", errorstr);
+            return;
+        }
+    }
+
+    emuThread->emuUnpause();
+}
+
 void MainWindow::onROMInfo()
 {
     auto cart = emuInstance->nds->NDSCartSlot.GetCart();
@@ -1916,8 +1950,20 @@ void MainWindow::onOpenPathSettings()
 
 void MainWindow::onPathSettingsFinished(int res)
 {
-    if (PathSettingsDialog::needsReset)
+    const bool reload = PathSettingsDialog::needsReload;
+    PathSettingsDialog::needsReload = false;
+
+    if (reload)
+    {
+        // The patch list path changed: the cart has to be rebuilt from the file.
+        QString errorstr;
+        if (!emuThread->reloadROM(errorstr))
+            QMessageBox::critical(this, "melonDS", errorstr);
+    }
+    else if (PathSettingsDialog::needsReset)
+    {
         onReset();
+    }
 
     emuThread->emuUnpause();
 }
