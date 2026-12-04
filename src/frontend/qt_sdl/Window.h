@@ -129,6 +129,7 @@ private slots:
     void onCheatsDialogFinished(int res);
     void onSetupRomPatches();
     void onRomPatchesDialogFinished(int res);
+    void onCopyPatchDiagnostics();
     void onROMInfo();
     void onRAMInfo();
     void onOpenTitleManager();
@@ -254,6 +255,7 @@ public:
     QAction* actEnableCheats;
     QAction* actSetupCheats;
     QAction* actSetupRomPatches;
+    QAction* actCopyPatchDiagnostics;
     QAction* actROMInfo;
     QAction* actRAMInfo;
     QAction* actTitleManager;
