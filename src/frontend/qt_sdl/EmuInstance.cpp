@@ -1892,6 +1892,177 @@ static bool ReadRomPatchFile(const std::string& path, std::unique_ptr<u8[]>& dat
     return true;
 }
 
+static std::string JoinPath(const std::string& dir, const std::string& name)
+{
+    if (dir.empty())
+        return name;
+
+    std::string path = dir;
+    if (path.back() != '/' && path.back() != '\\')
+        path += '/';
+
+    path += name;
+    return path;
+}
+
+static bool IsAbsolutePath(const std::string& path)
+{
+#ifdef _WIN32
+    if (path.size() >= 2 && path[1] == ':')
+        return true;
+
+    if (!path.empty() && (path[0] == '\\' || path[0] == '/'))
+        return true;
+#else
+    if (!path.empty() && path[0] == '/')
+        return true;
+#endif
+
+    return false;
+}
+
+// Loads the patch list for the current ROM ("<rom name>.mpl").
+void EmuInstance::loadPatches()
+{
+    patchList = nullptr;
+
+    if (baseAssetName.empty())
+        return;
+
+    std::string filename = getAssetPath(false, localCfg.GetString("PatchListPath"), ".mpl");
+
+    auto list = std::make_unique<RomPatchList>(filename);
+    if (list->Error)
+        Log(LogLevel::Warn, "[Patch] failed to parse \"%s\", ignoring it\n", filename.c_str());
+
+    patchList = std::move(list);
+}
+
+RomPatchList* EmuInstance::getPatchList()
+{
+    if (!patchList)
+        loadPatches();
+
+    return patchList.get();
+}
+
+std::string EmuInstance::resolvePatchPath(const RomPatchEntry& entry) const
+{
+    if (entry.Path.empty())
+        return entry.Path;
+
+    if (IsAbsolutePath(entry.Path))
+        return entry.Path;
+
+    // Relative paths are resolved against the list file first, then the ROM.
+    if (patchList)
+    {
+        const std::string& listpath = patchList->Filename();
+        int sep = lastSep(listpath);
+
+        std::string listdir = (sep != -1) ? listpath.substr(0, sep) : "";
+        std::string candidate = JoinPath(listdir, entry.Path);
+
+        if (FileExists(candidate))
+            return candidate;
+    }
+
+    return JoinPath(baseROMDir, entry.Path);
+}
+
+bool EmuInstance::applyPatchFile(const std::string& path, std::unique_ptr<u8[]>& filedata, u32& filelen,
+                                 AppliedRomPatch& applied, QString& errorstr)
+{
+    std::unique_ptr<u8[]> patchdata = nullptr;
+    u32 patchlen = 0;
+
+    if (!ReadRomPatchFile(path, patchdata, patchlen))
+    {
+        errorstr = QString::fromStdString("Cannot read the patch file: " + path);
+        return false;
+    }
+
+    Patch::Format fmt = Patch::Detect(patchdata.get(), patchlen);
+    if (fmt == Patch::Format::None)
+    {
+        errorstr = QString::fromStdString("Unsupported patch file: " + path);
+        return false;
+    }
+
+    Patch::Result patched = Patch::Apply(fmt, filedata.get(), filelen, patchdata.get(), patchlen);
+    if (!patched.IsOk())
+    {
+        errorstr = QString::fromStdString(path + ": " + patched.Error);
+        return false;
+    }
+
+    applied.Path = path;
+    applied.Format = fmt;
+    applied.SrcLength = filelen;
+    applied.DstLength = patched.Length;
+    applied.DstCrc32 = CRC32(patched.Data.get(), (int)patched.Length, 0);
+
+    Log(LogLevel::Info, "[Patch] applied \"%s\" (%s): %u -> %u bytes, crc32 %08X\n",
+        path.c_str(), Patch::FormatName(fmt), applied.SrcLength, applied.DstLength, applied.DstCrc32);
+
+    filedata = std::move(patched.Data);
+    filelen = patched.Length;
+
+    return true;
+}
+
+// Applies the patch list of the current ROM. When the ROM has no list file,
+// falls back to the same-named patch sitting next to the ROM (v0 behaviour).
+bool EmuInstance::applyRomPatches(const QStringList& filepath, std::unique_ptr<u8[]>& filedata,
+                                  u32& filelen, QString& errorstr)
+{
+    appliedPatches.clear();
+    loadPatches();
+
+    if (!patchList || !patchList->Exists)
+    {
+        applyAutoDiscoveredPatch(filepath, filedata, filelen);
+        return true;
+    }
+
+    const bool strict = localCfg.GetBool("RomPatch.Strict");
+
+    int index = 0;
+    for (auto& entry : patchList->Entries())
+    {
+        index++;
+
+        if (!entry.Enabled)
+            continue;
+
+        std::string path = resolvePatchPath(entry);
+
+        AppliedRomPatch applied;
+        if (!applyPatchFile(path, filedata, filelen, applied, errorstr))
+        {
+            Log(LogLevel::Error, "[Patch] entry %d (%s) was not applied: %s\n",
+                index, path.c_str(), errorstr.toStdString().c_str());
+
+            osdAddMessage(0xFFA0A0, "Patch failed: entry %d", index);
+
+            if (strict)
+                return false;
+
+            errorstr.clear();
+            continue;
+        }
+
+        appliedPatches.push_back(applied);
+    }
+
+    if (appliedPatches.empty())
+        Log(LogLevel::Info, "[Patch] none\n");
+    else
+        osdAddMessage(0, "%d patch(es) applied", (int)appliedPatches.size());
+
+    return true;
+}
+
 // Looks for a patch next to the ROM, named after it, and applies the first
 // one that is found and valid. Failing to apply a patch is not fatal: the
 // problem is logged and the ROM is loaded unpatched.
@@ -1904,7 +2075,7 @@ static bool ReadRomPatchFile(const std::string& path, std::unique_ptr<u8[]>& dat
 //
 // The patched data is always a fresh buffer, so the engine can use memcpy.
 // An in-place re-patch of a live cart would need memmove in the engine.
-void EmuInstance::applyAutoRomPatch(const QStringList& filepath, std::unique_ptr<u8[]>& filedata, u32& filelen)
+void EmuInstance::applyAutoDiscoveredPatch(const QStringList& filepath, std::unique_ptr<u8[]>& filedata, u32& filelen)
 {
     // An empty baseROMDir is legitimate: the ROM was given as a bare file
     // name, so patches are looked for next to it in the working directory.
@@ -1959,36 +2130,17 @@ void EmuInstance::applyAutoRomPatch(const QStringList& filepath, std::unique_ptr
             if (!FileExists(path))
                 continue;
 
-            std::unique_ptr<u8[]> patchdata = nullptr;
-            u32 patchlen = 0;
-            if (!ReadRomPatchFile(path, patchdata, patchlen))
+            AppliedRomPatch applied;
+            QString err;
+            if (!applyPatchFile(path, filedata, filelen, applied, err))
             {
-                Log(LogLevel::Warn, "[Patch] cannot read \"%s\", skipping\n", path.c_str());
-                continue;
-            }
-
-            Patch::Format fmt = Patch::Detect(patchdata.get(), patchlen);
-            if (fmt == Patch::Format::None)
-            {
-                Log(LogLevel::Warn, "[Patch] \"%s\" is not a supported patch, skipping\n", path.c_str());
-                continue;
-            }
-
-            Patch::Result patched = Patch::Apply(fmt, filedata.get(), filelen, patchdata.get(), patchlen);
-            if (!patched.IsOk())
-            {
-                Log(LogLevel::Error, "[Patch] \"%s\" was not applied: %s\n",
-                    path.c_str(), patched.Error.c_str());
+                Log(LogLevel::Warn, "[Patch] \"%s\" was not applied: %s\n",
+                    path.c_str(), err.toStdString().c_str());
                 osdAddMessage(0xFFA0A0, "Patch failed: %s%s", name.c_str(), suffix);
                 continue;
             }
 
-            Log(LogLevel::Info, "[Patch] applied \"%s\" (%s): %u -> %u bytes, crc32 %08X\n",
-                path.c_str(), Patch::FormatName(fmt), filelen, patched.Length,
-                CRC32(patched.Data.get(), (int)patched.Length, 0));
-
-            filedata = std::move(patched.Data);
-            filelen = patched.Length;
+            appliedPatches.push_back(applied);
 
             osdAddMessage(0, "Patch applied: %s%s", name.c_str(), suffix);
             return;
@@ -1996,6 +2148,34 @@ void EmuInstance::applyAutoRomPatch(const QStringList& filepath, std::unique_ptr
     }
 
     Log(LogLevel::Info, "[Patch] none\n");
+}
+
+bool EmuInstance::reloadROM(QString& errorstr)
+{
+    if (lastROMFile.isEmpty())
+        return true;
+
+    if (!loadROM(lastROMFile, true, errorstr))
+    {
+        Log(LogLevel::Error, "[Patch] reloading the ROM failed: %s\n", errorstr.toStdString().c_str());
+        return false;
+    }
+
+    return true;
+}
+
+bool EmuInstance::loadUnpatchedROMData(std::unique_ptr<u8[]>& data, u32& length)
+{
+    data = nullptr;
+    length = 0;
+
+    if (lastROMFile.isEmpty())
+        return false;
+
+    std::string basepath;
+    std::string romname;
+
+    return loadROMData(lastROMFile, data, length, basepath, romname);
 }
 
 bool EmuInstance::loadROM(QStringList filepath, bool reset, QString& errorstr)
@@ -2017,10 +2197,21 @@ bool EmuInstance::loadROM(QStringList filepath, bool reset, QString& errorstr)
     baseROMName = romname;
     baseAssetName = romname.substr(0, romname.rfind('.'));
 
-    // Soft patching: apply a same-named .ips/.ips32/.bps/.ups patch sitting
-    // next to the ROM, before the cart is parsed. Purely in memory; the ROM
-    // file on disk is never touched.
-    applyAutoRomPatch(filepath, filedata, filelen);
+    lastROMFile = filepath;
+
+    originalROMLength = filelen;
+    originalCrcValid = (filelen >= 0x200);
+    originalHeaderCrc32 = originalCrcValid ? ~CRC32(filedata.get(), 0x200, 0) : 0;
+
+    // Soft patching: apply this ROM's patch list, or fall back to a patch
+    // sitting next to the ROM. Purely in memory; the ROM file is never touched.
+    if (!applyRomPatches(filepath, filedata, filelen, errorstr))
+    {
+        if (errorstr.isEmpty())
+            errorstr = "Failed to load the DS ROM.";
+
+        return false;
+    }
 
     u32 savelen = 0;
     std::unique_ptr<u8[]> savedata = nullptr;
