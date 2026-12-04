@@ -35,6 +35,7 @@ namespace Platform = melonDS::Platform;
 PathSettingsDialog* PathSettingsDialog::currentDlg = nullptr;
 
 bool PathSettingsDialog::needsReset = false;
+bool PathSettingsDialog::needsReload = false;
 
 constexpr char errordialog[] = "melonDS cannot write to that directory.";
 
@@ -49,6 +50,7 @@ PathSettingsDialog::PathSettingsDialog(QWidget* parent) : QDialog(parent), ui(ne
     ui->txtSaveFilePath->setText(cfg.GetQString("SaveFilePath"));
     ui->txtSavestatePath->setText(cfg.GetQString("SavestatePath"));
     ui->txtCheatFilePath->setText(cfg.GetQString("CheatFilePath"));
+    ui->txtPatchListPath->setText(cfg.GetQString("PatchListPath"));
 
     int inst = emuInstance->getInstanceID();
     if (inst > 0)
@@ -80,6 +82,7 @@ void PathSettingsDialog::done(int r)
     }
     
     needsReset = false;
+    needsReload = false;
 
     if (r == QDialog::Accepted)
     {
@@ -108,14 +111,26 @@ void PathSettingsDialog::done(int r)
                     QMessageBox::Ok, QMessageBox::Cancel) != QMessageBox::Ok)
                 return;
 
+            const bool patchListPathChanged =
+                (ui->txtPatchListPath->text() != ui->txtPatchListPath->property("user_originalValue").toString());
+
             auto& cfg = emuInstance->getLocalConfig();
             cfg.SetQString("SaveFilePath", ui->txtSaveFilePath->text());
             cfg.SetQString("SavestatePath", ui->txtSavestatePath->text());
             cfg.SetQString("CheatFilePath", ui->txtCheatFilePath->text());
+            cfg.SetQString("PatchListPath", ui->txtPatchListPath->text());
 
             Config::Save();
 
-            needsReset = true;
+            if (patchListPathChanged)
+            {
+                // The patch list moved: the ROM has to be rebuilt from the file.
+                needsReload = true;
+            }
+            else
+            {
+                needsReset = true;
+            }
         }
     }
 
@@ -173,4 +188,21 @@ void PathSettingsDialog::on_btnCheatFileBrowse_clicked()
     }
 
     ui->txtCheatFilePath->setText(dir);
+}
+
+void PathSettingsDialog::on_btnPatchListBrowse_clicked()
+{
+    QString dir = QFileDialog::getExistingDirectory(this,
+                                                     "Select patch list path...",
+                                                     emuDirectory);
+
+    if (dir.isEmpty()) return;
+    
+    if (!QTemporaryFile(dir).open())
+    {
+        QMessageBox::critical(this, "melonDS", errordialog);
+        return;
+    }
+
+    ui->txtPatchListPath->setText(dir);
 }
