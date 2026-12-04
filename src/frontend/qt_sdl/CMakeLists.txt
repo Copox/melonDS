@@ -13,6 +13,8 @@ set(SOURCES_QT_SDL
     EmuThread.cpp
     CheatImportDialog.cpp
     CheatsDialog.cpp
+    RomPatchDialog.cpp
+    RomPatchDialog.h
     Config.cpp
     DateTimeDialog.cpp
     EmuSettingsDialog.cpp
