@@ -20,6 +20,9 @@
 #include "ui_ROMInfoDialog.h"
 
 #include <QFileDialog>
+#include <QGroupBox>
+#include <QLabel>
+#include <QVBoxLayout>
 
 #include "gif-h/gif.h"
 
@@ -27,6 +30,9 @@
 #include "NDSCart.h"
 #include "Platform.h"
 #include "Config.h"
+#include "EmuInstance.h"
+#include "RomPatchList.h"
+#include "Patch/PatchFormat.h"
 #include "main.h"
 
 using namespace melonDS;
@@ -53,6 +59,52 @@ ROMInfoDialog::ROMInfoDialog(QWidget* parent) : QDialog(parent), ui(new Ui::ROMI
     auto rom = emuInstance->getNDS()->NDSCartSlot.GetCart();
     populateBannerInfo(rom->Banner());
     populateHeaderInfo(rom->GetHeader());
+    populatePatchInfo();
+}
+
+// Adds a "Patches" box listing the soft patches applied to this ROM. The box is
+// built in code so the .ui file does not need to know about it.
+void ROMInfoDialog::populatePatchInfo()
+{
+    auto* group = new QGroupBox("Patches", this);
+    auto* layout = new QVBoxLayout(group);
+
+    auto* label = new QLabel(group);
+    label->setWordWrap(true);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+    QString text;
+
+    // Copied: getPatchList() may rebuild the list object.
+    const std::vector<AppliedRomPatch> applied = emuInstance->getAppliedPatches();
+    if (applied.empty())
+    {
+        RomPatchList* list = emuInstance->getPatchList();
+        if (list && list->Exists)
+            text = QString("No patch applied. List file: %1").arg(QString::fromStdString(list->Filename()));
+        else
+            text = "No patch applied. This ROM has no patch list.";
+    }
+    else
+    {
+        int index = 0;
+        for (const auto& patch : applied)
+        {
+            index++;
+            text += QString::asprintf("%d. %s (%s)  %u -> %u bytes, crc32 0x%08X\n",
+                                      index, patch.Path.c_str(),
+                                      Patch::FormatName(patch.Format),
+                                      patch.SrcLength, patch.DstLength, patch.DstCrc32);
+        }
+
+        text += QString::asprintf("Result: %u bytes, crc32 0x%08X",
+                                  applied.back().DstLength, applied.back().DstCrc32);
+    }
+
+    label->setText(text);
+    layout->addWidget(label);
+
+    ui->gridLayout->addWidget(group, ui->gridLayout->rowCount(), 0, 1, 2);
 }
 
 void ROMInfoDialog::populateBannerInfo(const NDSBanner* banner)
