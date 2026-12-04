@@ -16,26 +16,43 @@
     with melonDS. If not, see http://www.gnu.org/licenses/.
 */
 
+#include <algorithm>
+#include <functional>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <QAbstractItemView>
+#include <QAction>
+#include <QBrush>
 #include <QCheckBox>
+#include <QColor>
+#include <QDateTime>
+#include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QDropEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
+#include <QItemSelectionModel>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
+#include <QPoint>
 #include <QPushButton>
 #include <QStringList>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include "main.h"
+#include "Config.h"
 #include "EmuInstance.h"
 #include "RomPatchDialog.h"
 
@@ -55,7 +72,18 @@ constexpr int kColumnEnabled = 0;
 constexpr int kColumnIndex = 1;
 constexpr int kColumnFile = 2;
 constexpr int kColumnNote = 3;
+constexpr int kColumnStatus = 4;
 
+const QColor kColorError(0xFF, 0xA0, 0xA0);
+const QColor kColorWarning(0xFF, 0xC0, 0x40);
+
+}
+
+void PatchTableWidget::dropEvent(QDropEvent* event)
+{
+    // Qt moves the row itself; the dialog then re-reads the row order.
+    QTableWidget::dropEvent(event);
+    emit rowsDropped();
 }
 
 RomPatchDialog::RomPatchDialog(QWidget* parent) : QDialog(parent)
@@ -68,9 +96,32 @@ RomPatchDialog::RomPatchDialog(QWidget* parent) : QDialog(parent)
     setWindowModality(Qt::ApplicationModal);
 
     updating = false;
+    reloadedFromDisk = false;
 
     emuInstance = ((MainWindow*)parent)->getEmuInstance();
     patchList = emuInstance->getPatchList();
+
+    // If the .mpl file was edited outside melonDS since it was loaded, offer to
+    // pick up the new contents instead of silently overwriting them on OK.
+    if (patchList && patchList->Exists)
+    {
+        const QDateTime onDisk = QFileInfo(QString::fromStdString(patchList->Filename())).lastModified();
+        const QDateTime known = emuInstance->getPatchListTimestamp();
+
+        if (known.isValid() && onDisk.isValid() && onDisk != known)
+        {
+            if (QMessageBox::question(this, "ROM patches",
+                                      "The patch list file was modified outside of melonDS.\n\n"
+                                      "Reload it from disk? Answering No keeps the version currently "
+                                      "in memory and overwrites the file when you press OK.",
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes)
+            {
+                patchList = nullptr;
+                patchList = emuInstance->getPatchList();
+                reloadedFromDisk = true;
+            }
+        }
+    }
 
     buildUi();
     rebuildTable();
@@ -102,14 +153,17 @@ void RomPatchDialog::buildUi()
     auto* mainLayout = new QVBoxLayout(this);
 
     // Target ROM identity
-    QString title = "";
-    QString code = "";
+    QString title;
+    QString code;
 
-    if (auto cart = emuInstance->getNDS()->NDSCartSlot.GetCart())
+    if (emuInstance->getNDS())
     {
-        const auto& header = cart->GetHeader();
-        title = QString::fromLatin1(header.GameTitle, 12).trimmed();
-        code = QString::fromLatin1(header.GameCode, 4);
+        if (auto cart = emuInstance->getNDS()->NDSCartSlot.GetCart())
+        {
+            const auto& header = cart->GetHeader();
+            title = QString::fromLatin1(header.GameTitle, 12).trimmed();
+            code = QString::fromLatin1(header.GameCode, 4);
+        }
     }
 
     QString crctext = "unknown";
@@ -128,34 +182,45 @@ void RomPatchDialog::buildUi()
     labelHint->setWordWrap(true);
     mainLayout->addWidget(labelHint);
 
-    table = new QTableWidget(0, 4, this);
-    table->setHorizontalHeaderLabels({ "On", "#", "Patch file", "Note" });
+    table = new PatchTableWidget(this);
+    table->setColumnCount(5);
+    table->setRowCount(0);
+    table->setHorizontalHeaderLabels({ "On", "#", "Patch file", "Note", "Status" });
     table->verticalHeader()->setVisible(false);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     table->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::SelectedClicked |
                            QAbstractItemView::EditKeyPressed);
+    table->setDragDropMode(QAbstractItemView::InternalMove);
+    table->setDefaultDropAction(Qt::MoveAction);
+    table->setDragDropOverwriteMode(false);
+    table->setDropIndicatorShown(true);
+    table->setContextMenuPolicy(Qt::CustomContextMenu);
     table->horizontalHeader()->setStretchLastSection(true);
     table->setColumnWidth(kColumnEnabled, 36);
     table->setColumnWidth(kColumnIndex, 36);
-    table->setColumnWidth(kColumnFile, 340);
+    table->setColumnWidth(kColumnFile, 320);
+    table->setColumnWidth(kColumnStatus, 90);
     mainLayout->addWidget(table, 1);
 
     connect(table, &QTableWidget::itemChanged, this, &RomPatchDialog::onTableItemChanged);
     connect(table, &QTableWidget::itemSelectionChanged, this, &RomPatchDialog::onSelectionChanged);
+    connect(table, &QTableWidget::customContextMenuRequested, this, &RomPatchDialog::onContextMenu);
+    connect(table, &PatchTableWidget::rowsDropped, this, &RomPatchDialog::onRowsDropped);
 
     auto* buttonRow = new QHBoxLayout();
     btnAdd = new QPushButton("Add...", this);
     btnRemove = new QPushButton("Remove", this);
-    btnUp = new QPushButton("Up", this);
-    btnDown = new QPushButton("Down", this);
+    btnEnableAll = new QPushButton("Enable all", this);
+    btnDisableAll = new QPushButton("Disable all", this);
     btnValidate = new QPushButton("Validate", this);
     btnScan = new QPushButton("Scan same-name patches...", this);
 
     buttonRow->addWidget(btnAdd);
     buttonRow->addWidget(btnRemove);
-    buttonRow->addWidget(btnUp);
-    buttonRow->addWidget(btnDown);
+    buttonRow->addSpacing(16);
+    buttonRow->addWidget(btnEnableAll);
+    buttonRow->addWidget(btnDisableAll);
     buttonRow->addSpacing(16);
     buttonRow->addWidget(btnValidate);
     buttonRow->addWidget(btnScan);
@@ -164,8 +229,8 @@ void RomPatchDialog::buildUi()
 
     connect(btnAdd, &QPushButton::clicked, this, &RomPatchDialog::onAddClicked);
     connect(btnRemove, &QPushButton::clicked, this, &RomPatchDialog::onRemoveClicked);
-    connect(btnUp, &QPushButton::clicked, this, &RomPatchDialog::onUpClicked);
-    connect(btnDown, &QPushButton::clicked, this, &RomPatchDialog::onDownClicked);
+    connect(btnEnableAll, &QPushButton::clicked, this, &RomPatchDialog::onEnableAllClicked);
+    connect(btnDisableAll, &QPushButton::clicked, this, &RomPatchDialog::onDisableAllClicked);
     connect(btnValidate, &QPushButton::clicked, this, &RomPatchDialog::onValidateClicked);
     connect(btnScan, &QPushButton::clicked, this, &RomPatchDialog::onScanClicked);
 
@@ -196,6 +261,12 @@ void RomPatchDialog::buildUi()
         emuInstance->getLocalConfig().SetBool("RomPatch.Strict", checked);
     });
 
+    chkLogToFile = new QCheckBox("Write debug log to logs/melonds.log", this);
+    chkLogToFile->setChecked(emuInstance->getLocalConfig().GetBool("Emu.LogToFile"));
+    mainLayout->addWidget(chkLogToFile);
+
+    connect(chkLogToFile, &QCheckBox::toggled, this, &RomPatchDialog::onLogToggled);
+
     buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     btnReload = buttonBox->addButton("Save and Reload", QDialogButtonBox::ActionRole);
     btnReload->setToolTip("Save the list, then read the ROM again so the patches take effect.");
@@ -209,7 +280,7 @@ void RomPatchDialog::buildUi()
         accept();
     });
 
-    resize(780, 500);
+    resize(820, 520);
 }
 
 void RomPatchDialog::done(int r)
@@ -223,6 +294,8 @@ void RomPatchDialog::done(int r)
             return;
         }
 
+        Config::Save();
+
         if (!needsReload)
             emuInstance->osdAddMessage(0, "Patch list saved");
     }
@@ -235,9 +308,12 @@ void RomPatchDialog::done(int r)
     closeDlg();
 }
 
-void RomPatchDialog::rebuildTable()
+void RomPatchDialog::rebuildTable(int selectRow)
 {
     updating = true;
+
+    const int keepRow = (selectRow >= 0) ? selectRow : selectedRow();
+
     table->setRowCount(0);
 
     if (patchList)
@@ -251,41 +327,106 @@ void RomPatchDialog::rebuildTable()
             auto* onItem = new QTableWidgetItem();
             onItem->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled | Qt::ItemIsSelectable);
             onItem->setCheckState(entry.Enabled ? Qt::Checked : Qt::Unchecked);
+            onItem->setData(Qt::UserRole, row);
             table->setItem(row, kColumnEnabled, onItem);
 
             auto* numItem = new QTableWidgetItem(QString::number(row + 1));
-            numItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+            numItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled);
             table->setItem(row, kColumnIndex, numItem);
 
             auto* fileItem = new QTableWidgetItem(QString::fromStdString(entry.Path));
-            fileItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+            fileItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled);
+            fileItem->setToolTip(QString::fromStdString(emuInstance->resolvePatchPath(entry)));
             table->setItem(row, kColumnFile, fileItem);
 
             auto* noteItem = new QTableWidgetItem(QString::fromStdString(entry.Description));
+            noteItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable |
+                               Qt::ItemIsDragEnabled);
             table->setItem(row, kColumnNote, noteItem);
+
+            auto* statusItem = new QTableWidgetItem();
+            statusItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled);
+            table->setItem(row, kColumnStatus, statusItem);
 
             row++;
         }
-
-        if (row > 0)
-            table->selectRow(0);
     }
 
     updating = false;
 
-    // The hint depends on whether a list file already exists.
+    refreshStatusColumn();
+
     if (!patchList)
-    {
         labelHint->setText("No ROM is loaded.");
-    }
     else
-    {
-        labelHint->setText(QString("List file: %1  -  changes take effect with \"Save and Reload\", "
-                                   "or when the ROM is loaded again.")
+        labelHint->setText(QString("List file: %1\n"
+                                   "Drag rows to set the order they are applied in. "
+                                   "Changes take effect with \"Save and Reload\", or when the ROM is loaded again.")
                            .arg(QString::fromStdString(patchList->Filename())));
+
+    if (table->rowCount() > 0)
+    {
+        const int row = (keepRow >= 0 && keepRow < table->rowCount()) ? keepRow : 0;
+        table->selectRow(row);
     }
 
     updateButtons();
+}
+
+// Re-reads the row order after a drag & drop move and applies it to the entries.
+void RomPatchDialog::onRowsDropped()
+{
+    if (updating || !patchList)
+        return;
+
+    auto& entries = patchList->Entries();
+    const int count = (int)entries.size();
+    if (count <= 0)
+        return;
+
+    std::vector<int> order;
+    order.reserve(count);
+
+    for (int row = 0; row < table->rowCount(); row++)
+        order.push_back(rowId(row));
+
+    std::vector<char> seen(count, 0);
+    bool valid = ((int)order.size() == count);
+
+    for (int id : order)
+    {
+        if (id < 0 || id >= count || seen[id])
+        {
+            valid = false;
+            break;
+        }
+
+        seen[id] = 1;
+    }
+
+    if (!valid)
+    {
+        // Something unexpected happened; fall back to the stored order.
+        rebuildTable();
+        return;
+    }
+
+    const int movedId = rowId(selectedRow());
+
+    std::vector<RomPatchEntry> reordered;
+    reordered.reserve(count);
+
+    std::vector<int> newRowOfId(count, -1);
+
+    for (int newRow = 0; newRow < count; newRow++)
+    {
+        reordered.push_back(entries[order[newRow]]);
+        newRowOfId[order[newRow]] = newRow;
+    }
+
+    entries = std::move(reordered);
+
+    rebuildTable((movedId >= 0 && movedId < count) ? newRowOfId[movedId] : -1);
 }
 
 void RomPatchDialog::onTableItemChanged(QTableWidgetItem* item)
@@ -311,14 +452,23 @@ void RomPatchDialog::onSelectionChanged()
     updateButtons();
 }
 
-int RomPatchDialog::currentRow() const
+int RomPatchDialog::selectedRow() const
 {
     return table->currentRow();
 }
 
+int RomPatchDialog::rowId(int row) const
+{
+    if (row < 0)
+        return -1;
+
+    QTableWidgetItem* item = table->item(row, kColumnEnabled);
+    return item ? item->data(Qt::UserRole).toInt() : -1;
+}
+
 void RomPatchDialog::updateDetails()
 {
-    const int row = currentRow();
+    const int row = selectedRow();
 
     if (!patchList || row < 0 || (size_t)row >= patchList->Entries().size())
     {
@@ -360,14 +510,89 @@ void RomPatchDialog::updateDetails()
     labelCrcs->setText(crcs);
 }
 
+void RomPatchDialog::refreshStatusColumn()
+{
+    if (!patchList || updating)
+        return;
+
+    updating = true;
+
+    for (int row = 0; row < table->rowCount(); row++)
+    {
+        if ((size_t)row >= patchList->Entries().size())
+            break;
+
+        auto& entry = patchList->Entries()[row];
+        const std::string path = emuInstance->resolvePatchPath(entry);
+
+        QString status;
+        QBrush brush; // NoBrush: keep the default text colour
+
+        if (!QFile::exists(QString::fromStdString(path)))
+        {
+            status = "missing";
+            brush = QBrush(kColorError);
+        }
+        else
+        {
+            QFile file(QString::fromStdString(path));
+            if (!file.open(QIODevice::ReadOnly))
+            {
+                status = "unreadable";
+                brush = QBrush(kColorError);
+            }
+            else
+            {
+                const QByteArray head = file.read(8);
+                file.close();
+
+                const Patch::Format fmt = Patch::Detect((const u8*)head.constData(), (u32)head.size());
+                if (fmt == Patch::Format::None)
+                {
+                    status = "unsupported";
+                    brush = QBrush(kColorError);
+                }
+                else if (entry.HasFileInfo)
+                {
+                    u32 size = 0;
+                    u32 crc = 0;
+
+                    if (patchFileInfo(path, size, crc) && (size != entry.PatchSize || crc != entry.PatchCrc32))
+                    {
+                        status = "crc?";
+                        brush = QBrush(kColorWarning);
+                    }
+                    else
+                    {
+                        status = "OK";
+                    }
+                }
+                else
+                {
+                    status = "OK";
+                }
+            }
+        }
+
+        QTableWidgetItem* item = table->item(row, kColumnStatus);
+        if (item)
+        {
+            item->setText(status);
+            item->setForeground(brush);
+        }
+    }
+
+    updating = false;
+}
+
 void RomPatchDialog::updateButtons()
 {
-    const bool hasSelection = (currentRow() >= 0);
+    const bool hasSelection = (selectedRow() >= 0);
     const int rows = table->rowCount();
 
     btnRemove->setEnabled(hasSelection);
-    btnUp->setEnabled(hasSelection && currentRow() > 0);
-    btnDown->setEnabled(hasSelection && currentRow() < (rows - 1));
+    btnEnableAll->setEnabled(rows > 0);
+    btnDisableAll->setEnabled(rows > 0);
     btnValidate->setEnabled(rows > 0);
     btnAdd->setEnabled(patchList != nullptr);
     btnScan->setEnabled(!emuInstance->getLastROMFile().isEmpty());
@@ -386,6 +611,13 @@ std::string RomPatchDialog::entryStoredPath(const QString& absolutePath) const
     }
 
     return absolutePath.toStdString();
+}
+
+QString RomPatchDialog::entryFolder(const std::string& path) const
+{
+    const QString full = QString::fromStdString(path);
+    const int sep = full.lastIndexOf('/');
+    return (sep != -1) ? full.left(sep) : QString();
 }
 
 void RomPatchDialog::appendEntry(const QString& absolutePath)
@@ -413,11 +645,14 @@ void RomPatchDialog::onAddClicked()
     if (!patchList)
         return;
 
-    QString startdir;
-    const QString listPath = QString::fromStdString(patchList->Filename());
-    const int sep = listPath.lastIndexOf('/');
-    if (sep != -1)
-        startdir = listPath.left(sep);
+    QString startdir = emuInstance->getLocalConfig().GetQString("Patch.LastDirectory");
+
+    if (startdir.isEmpty() || !QFileInfo(startdir).isDir())
+    {
+        const QString listPath = QString::fromStdString(patchList->Filename());
+        const int sep = listPath.lastIndexOf('/');
+        startdir = (sep != -1) ? listPath.left(sep) : QString();
+    }
 
     const QStringList files = QFileDialog::getOpenFileNames(this, "Add patch files", startdir,
         "Patch files (*.bps *.ups *.ips *.ips32);;All files (*)");
@@ -427,6 +662,8 @@ void RomPatchDialog::onAddClicked()
 
     for (const auto& file : files)
         appendEntry(file);
+
+    emuInstance->getLocalConfig().SetQString("Patch.LastDirectory", entryFolder(files.first().toStdString()));
 
     rebuildTable();
 
@@ -443,50 +680,145 @@ void RomPatchDialog::onRemoveClicked()
     if (!patchList)
         return;
 
-    const int row = currentRow();
+    QList<int> rows;
+    for (const QModelIndex& index : table->selectionModel()->selectedRows())
+        rows.append(index.row());
+
+    if (rows.isEmpty())
+        return;
+
+    std::sort(rows.begin(), rows.end(), std::greater<int>());
+
+    for (int row : rows)
+    {
+        if (row >= 0 && (size_t)row < patchList->Entries().size())
+            patchList->Entries().erase(patchList->Entries().begin() + row);
+    }
+
+    rebuildTable();
+
+    if (table->rowCount() > 0 && selectedRow() < 0)
+        table->selectRow(0);
+
+    updateDetails();
+}
+
+void RomPatchDialog::onEnableAllClicked()
+{
+    if (!patchList)
+        return;
+
+    for (auto& entry : patchList->Entries())
+        entry.Enabled = true;
+
+    rebuildTable();
+}
+
+void RomPatchDialog::onDisableAllClicked()
+{
+    if (!patchList)
+        return;
+
+    for (auto& entry : patchList->Entries())
+        entry.Enabled = false;
+
+    rebuildTable();
+}
+
+void RomPatchDialog::onContextMenu(const QPoint& pos)
+{
+    if (!patchList)
+        return;
+
+    const QModelIndex index = table->indexAt(pos);
+    if (!index.isValid())
+        return;
+
+    table->selectRow(index.row());
+
+    QMenu menu(this);
+    QAction* showAction = menu.addAction("Show in file manager");
+    QAction* editAction = menu.addAction("Edit path...");
+    menu.addSeparator();
+    QAction* removeAction = menu.addAction("Remove");
+
+    QAction* chosen = menu.exec(table->viewport()->mapToGlobal(pos));
+
+    if (chosen == showAction)
+        onShowInFileManager();
+    else if (chosen == editAction)
+        onEditPath();
+    else if (chosen == removeAction)
+        onRemoveClicked();
+}
+
+void RomPatchDialog::onShowInFileManager()
+{
+    if (!patchList)
+        return;
+
+    const int row = selectedRow();
     if (row < 0 || (size_t)row >= patchList->Entries().size())
         return;
 
-    patchList->Entries().erase(patchList->Entries().begin() + row);
-    rebuildTable();
+    const std::string path = emuInstance->resolvePatchPath(patchList->Entries()[row]);
+    const QString folder = entryFolder(path);
 
-    if (table->rowCount() > 0)
+    if (folder.isEmpty())
+        return;
+
+    QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
+}
+
+void RomPatchDialog::onEditPath()
+{
+    if (!patchList)
+        return;
+
+    const int row = selectedRow();
+    if (row < 0 || (size_t)row >= patchList->Entries().size())
+        return;
+
+    auto& entry = patchList->Entries()[row];
+    const QString current = QString::fromStdString(emuInstance->resolvePatchPath(entry));
+
+    bool ok = false;
+    const QString path = QInputDialog::getText(this, "ROM patches", "Patch file path:",
+                                               QLineEdit::Normal, current, &ok);
+
+    if (!ok || path.isEmpty())
+        return;
+
+    entry.Path = entryStoredPath(path);
+
+    rebuildTable(row);
+    updateDetails();
+}
+
+void RomPatchDialog::onLogToggled(bool checked)
+{
+    emuInstance->setLogToFileEnabled(checked);
+    Config::Save();
+
+    if (checked)
     {
-        const int next = (row < table->rowCount()) ? row : (table->rowCount() - 1);
-        table->selectRow(next);
+        emuInstance->osdAddMessage(0, "Log file enabled");
     }
-
-    updateDetails();
 }
 
-void RomPatchDialog::onUpClicked()
+bool RomPatchDialog::patchFileInfo(const std::string& path, u32& size, u32& crc) const
 {
-    if (!patchList)
-        return;
+    QFile file(QString::fromStdString(path));
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
 
-    const int row = currentRow();
-    if (row <= 0 || (size_t)row >= patchList->Entries().size())
-        return;
+    const QByteArray data = file.readAll();
+    file.close();
 
-    std::swap(patchList->Entries()[row - 1], patchList->Entries()[row]);
-    rebuildTable();
-    table->selectRow(row - 1);
-    updateDetails();
-}
+    size = (u32)data.size();
+    crc = CRC32((const u8*)data.constData(), (int)data.size(), 0);
 
-void RomPatchDialog::onDownClicked()
-{
-    if (!patchList)
-        return;
-
-    const int row = currentRow();
-    if (row < 0 || (size_t)(row + 1) >= patchList->Entries().size())
-        return;
-
-    std::swap(patchList->Entries()[row], patchList->Entries()[row + 1]);
-    rebuildTable();
-    table->selectRow(row + 1);
-    updateDetails();
+    return true;
 }
 
 void RomPatchDialog::onScanClicked()
@@ -617,6 +949,10 @@ bool RomPatchDialog::validateChain(QString& report)
         entry.OutCrc = CRC32(res.Data.get(), (int)res.Length, 0);
         entry.HasOutCrc = true;
 
+        entry.PatchSize = (u32)blob.size();
+        entry.PatchCrc32 = CRC32((const u8*)blob.constData(), (int)blob.size(), 0);
+        entry.HasFileInfo = true;
+
         data = std::move(res.Data);
         len = res.Length;
     }
@@ -628,7 +964,9 @@ bool RomPatchDialog::validateChain(QString& report)
 
     report = lines.join('\n');
 
+    refreshStatusColumn();
     updateDetails();
+
     return ok;
 }
 
@@ -651,8 +989,16 @@ bool RomPatchDialog::saveList()
     patchList->RomSize = emuInstance->getOriginalROMLength();
     patchList->RomCrc32 = emuInstance->getOriginalHeaderCrc32();
 
-    if (auto cart = emuInstance->getNDS()->NDSCartSlot.GetCart())
-        patchList->RomGameCode = cart->GetHeader().GameCodeAsU32();
+    if (emuInstance->getNDS())
+    {
+        if (auto cart = emuInstance->getNDS()->NDSCartSlot.GetCart())
+            patchList->RomGameCode = cart->GetHeader().GameCodeAsU32();
+    }
 
-    return patchList->Save();
+    if (!patchList->Save())
+        return false;
+
+    emuInstance->setPatchListTimestamp(QFileInfo(QString::fromStdString(patchList->Filename())).lastModified());
+
+    return true;
 }
