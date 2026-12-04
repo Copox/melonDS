@@ -652,6 +652,18 @@ void EmuThread::handleMessages()
         case msg_EnableCheats:
             emuInstance->enableCheats(msg.param.value<bool>());
             break;
+
+        case msg_ReloadROM:
+            msgResult = 0;
+            msgError = "";
+            if (!emuInstance->reloadROM(msgError))
+                break;
+
+            if (emuInstance->nds)
+                emuInstance->nds->Start();
+
+            msgResult = 1;
+            break;
         }
 
         msgSemaphore.release();
@@ -793,6 +805,14 @@ int EmuThread::bootFirmware(QString& errorstr)
     sendMessage(msg_EmuRun);
     waitMessage();
     errorstr = "";
+    return msgResult;
+}
+
+int EmuThread::reloadROM(QString& errorstr)
+{
+    sendMessage(msg_ReloadROM);
+    waitMessage();
+    errorstr = msgResult ? "" : msgError;
     return msgResult;
 }
 
