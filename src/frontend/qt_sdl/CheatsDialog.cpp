@@ -55,7 +55,14 @@ CheatsDialog::CheatsDialog(QWidget* parent) : QDialog(parent), ui(new Ui::Cheats
 
     auto rom = emuInstance->getNDS()->NDSCartSlot.GetCart();
     gameCode = rom->GetHeader().GameCodeAsU32();
-    gameChecksum = ~CRC32(rom->GetROM(), 0x200, 0);
+
+    // The cheat database identifies ROMs by the CRC32 of the first 0x200 bytes.
+    // Soft patches may have rewritten those bytes, so prefer the checksum taken
+    // before patching, and only fall back to the loaded cart when it is unknown.
+    if (emuInstance->hasOriginalHeaderCrc32())
+        gameChecksum = emuInstance->getOriginalHeaderCrc32();
+    else
+        gameChecksum = ~CRC32(rom->GetROM(), 0x200, 0);
 
     codeFile = emuInstance->getCheatFile();
 
