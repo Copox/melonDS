@@ -78,6 +78,7 @@ private:
 
     void populateBannerInfo(const melonDS::NDSBanner* banner);
     void populateHeaderInfo(const melonDS::NDSHeader& header);
+    void populatePatchInfo();
 };
 
 #endif // ROMINFODIALOG_H
