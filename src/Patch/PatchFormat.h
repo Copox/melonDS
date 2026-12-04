@@ -47,7 +47,11 @@ const char* FormatName(Format fmt) noexcept;
 inline constexpr u32 MaxOutputLength = 512 * 1024 * 1024;
 
 /// Largest patch file this engine will read.
-inline constexpr u32 MaxPatchLength = 64 * 1024 * 1024;
+/// Whole-ROM patches (a BPS/UPS generated from a full target image) can be a
+/// large fraction of the ROM itself, so this is sized well above any single
+/// IPS/UPS/BPS file produced for a small hack, but still below the output limit
+/// so a patch can never be bigger than the ROM it patches.
+inline constexpr u32 MaxPatchLength = 256 * 1024 * 1024;
 
 }
 
