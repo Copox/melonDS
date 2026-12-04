@@ -812,11 +812,21 @@ bool RomPatchDialog::patchFileInfo(const std::string& path, u32& size, u32& crc)
     if (!file.open(QIODevice::ReadOnly))
         return false;
 
-    const QByteArray data = file.readAll();
-    file.close();
+    size = (u32)file.size();
+    crc = 0;
 
-    size = (u32)data.size();
-    crc = CRC32((const u8*)data.constData(), (int)data.size(), 0);
+    // Streamed: a whole-ROM patch can be tens of megabytes and must not be
+    // loaded in one piece just to display its status.
+    while (true)
+    {
+        const QByteArray block = file.read(1024 * 1024);
+        if (block.isEmpty())
+            break;
+
+        crc = CRC32((const u8*)block.constData(), (int)block.size(), crc);
+    }
+
+    file.close();
 
     return true;
 }
