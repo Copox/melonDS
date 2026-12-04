@@ -1870,29 +1870,72 @@ QString EmuInstance::getSavErrorString(std::string& filepath, bool gba)
 }
 
 // Reads a patch file into memory.
+// @param error Receives a human-readable reason when the read fails.
 // @returns false if the file cannot be read, or is too large to be a patch.
-static bool ReadRomPatchFile(const std::string& path, std::unique_ptr<u8[]>& data, u32& len)
+static bool ReadRomPatchFile(const std::string& path, std::unique_ptr<u8[]>& data, u32& len, QString& error)
 {
     FileHandle* f = OpenFile(path, FileMode::Read);
-    if (!f) return false;
-
-    u64 filelen = FileLength(f);
-    if (filelen == 0 || filelen > Patch::MaxPatchLength)
+    if (!f)
     {
-        CloseFile(f);
+        error = "cannot open the file";
         return false;
     }
 
-    auto buf = std::make_unique<u8[]>((size_t)filelen);
+    const u64 filelen = FileLength(f);
+
+    if (filelen == 0)
+    {
+        CloseFile(f);
+        error = "patch file is empty";
+        return false;
+    }
+
+    if (filelen > Patch::MaxPatchLength)
+    {
+        CloseFile(f);
+
+        const u64 limitMiB = (u64)Patch::MaxPatchLength >> 20;
+        error = QString("patch file is too large: %1 MiB (limit %2 MiB)")
+                    .arg(QString::number((qulonglong)(filelen >> 20)))
+                    .arg(QString::number((qulonglong)limitMiB));
+        return false;
+    }
+
+    auto buffer = std::make_unique<u8[]>((size_t)filelen);
+
+    // Read in chunks: a single giant read() is not guaranteed to fill the
+    // buffer, and a short read must be reported instead of silently truncating.
+    constexpr u64 kChunkSize = 1 * 1024 * 1024;
 
     FileRewind(f);
-    u64 numread = FileRead(buf.get(), filelen, 1, f);
+
+    u64 done = 0;
+    while (done < filelen)
+    {
+        u64 chunk = filelen - done;
+        if (chunk > kChunkSize)
+            chunk = kChunkSize;
+
+        const u64 numread = FileRead(buffer.get() + done, chunk, 1, f);
+        if (numread != 1)
+            break;
+
+        done += chunk;
+    }
+
     CloseFile(f);
 
-    if (numread != 1)
+    if (done != filelen)
+    {
+        error = QString("short read: %1 of %2 bytes")
+                    .arg(QString::number((qulonglong)done))
+                    .arg(QString::number((qulonglong)filelen));
         return false;
+    }
 
-    data = std::move(buf);
+    Log(LogLevel::Info, "[Patch] \"%s\": %u bytes\n", path.c_str(), (u32)filelen);
+
+    data = std::move(buffer);
     len = (u32)filelen;
     return true;
 }
@@ -1985,23 +2028,30 @@ bool EmuInstance::applyPatchFile(const std::string& path, std::unique_ptr<u8[]>&
     std::unique_ptr<u8[]> patchdata = nullptr;
     u32 patchlen = 0;
 
-    if (!ReadRomPatchFile(path, patchdata, patchlen))
+    QString readError;
+    if (!ReadRomPatchFile(path, patchdata, patchlen, readError))
     {
-        errorstr = QString::fromStdString("Cannot read the patch file: " + path);
+        errorstr = QString::fromStdString(path) + ": " + readError;
         return false;
     }
 
     Patch::Format fmt = Patch::Detect(patchdata.get(), patchlen);
     if (fmt == Patch::Format::None)
     {
-        errorstr = QString::fromStdString("Unsupported patch file: " + path);
+        errorstr = QString("%1: unsupported patch file (%2 bytes, unknown magic)")
+                       .arg(QString::fromStdString(path))
+                       .arg(QString::number((qulonglong)patchlen));
         return false;
     }
 
     Patch::Result patched = Patch::Apply(fmt, filedata.get(), filelen, patchdata.get(), patchlen);
     if (!patched.IsOk())
     {
-        errorstr = QString::fromStdString(path + ": " + patched.Error);
+        errorstr = QString("%1 (%2, %3 bytes): %4")
+                       .arg(QString::fromStdString(path),
+                            QString::fromLatin1(Patch::FormatName(fmt)),
+                            QString::number((qulonglong)patchlen),
+                            QString::fromStdString(patched.Error));
         return false;
     }
 
