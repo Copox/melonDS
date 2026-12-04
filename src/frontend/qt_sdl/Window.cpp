@@ -29,6 +29,7 @@
 
 #include <QProcess>
 #include <QApplication>
+#include <QClipboard>
 #include <QMessageBox>
 #include <QMenuBar>
 #include <QMimeDatabase>
@@ -631,6 +632,9 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
         }
         {
             QMenu * menu = menubar->addMenu("Help");
+            actCopyPatchDiagnostics = menu->addAction("Copy patch diagnostics");
+            connect(actCopyPatchDiagnostics, &QAction::triggered, this, &MainWindow::onCopyPatchDiagnostics);
+
             actAbout = menu->addAction("About...");
             connect(actAbout, &QAction::triggered, this, [&]
             {
@@ -1751,6 +1755,15 @@ void MainWindow::onRomPatchesDialogFinished(int res)
     }
 
     emuThread->emuUnpause();
+}
+
+void MainWindow::onCopyPatchDiagnostics()
+{
+    if (!emuInstance)
+        return;
+
+    QGuiApplication::clipboard()->setText(emuInstance->buildPatchDiagnostics());
+    emuInstance->osdAddMessage(0, "Patch diagnostics copied");
 }
 
 void MainWindow::onROMInfo()
