@@ -30,6 +30,7 @@
 #include <fstream>
 
 #include <QDateTime>
+#include <QFileInfo>
 
 #include <zstd.h>
 #ifdef ARCHIVE_SUPPORT_ENABLED
@@ -38,6 +39,7 @@
 #include "EmuInstance.h"
 #include "Config.h"
 #include "Platform.h"
+#include "LogFile.h"
 #include "Net.h"
 #include "MPInterface.h"
 
@@ -94,6 +96,9 @@ EmuInstance::EmuInstance(int inst) : deleting(false),
 
     cheatFile = nullptr;
     cheatsOn = localCfg.GetBool("EnableCheats");
+
+    // File logging is off unless the user turned it on.
+    Platform::LogFileSetEnabled(localCfg.GetBool("Emu.LogToFile"));
 
     doLimitFPS = globalCfg.GetBool("LimitFPS");
 
@@ -1925,6 +1930,7 @@ static bool IsAbsolutePath(const std::string& path)
 void EmuInstance::loadPatches()
 {
     patchList = nullptr;
+    patchListTimestamp = QDateTime();
 
     if (baseAssetName.empty())
         return;
@@ -1934,6 +1940,9 @@ void EmuInstance::loadPatches()
     auto list = std::make_unique<RomPatchList>(filename);
     if (list->Error)
         Log(LogLevel::Warn, "[Patch] failed to parse \"%s\", ignoring it\n", filename.c_str());
+
+    if (list->Exists)
+        patchListTimestamp = QFileInfo(QString::fromStdString(filename)).lastModified();
 
     patchList = std::move(list);
 }
@@ -2011,18 +2020,86 @@ bool EmuInstance::applyPatchFile(const std::string& path, std::unique_ptr<u8[]>&
     return true;
 }
 
+// Lists the paths that were tried for a relative or absolute entry, for error
+// messages when a patch file cannot be found.
+QString EmuInstance::describePatchPathCandidates(const RomPatchEntry& entry) const
+{
+    if (entry.Path.empty())
+        return QString();
+
+    QStringList candidates;
+
+    if (IsAbsolutePath(entry.Path))
+    {
+        candidates << QString::fromStdString(entry.Path);
+        return candidates.join(" | ");
+    }
+
+    if (patchList)
+    {
+        const std::string& listpath = patchList->Filename();
+        int sep = lastSep(listpath);
+        std::string listdir = (sep != -1) ? listpath.substr(0, sep) : "";
+
+        candidates << QString::fromStdString(JoinPath(listdir, entry.Path));
+    }
+
+    candidates << QString::fromStdString(JoinPath(baseROMDir, entry.Path));
+
+    return candidates.join(" | ");
+}
+
 // Applies the patch list of the current ROM. When the ROM has no list file,
 // falls back to the same-named patch sitting next to the ROM (v0 behaviour).
 bool EmuInstance::applyRomPatches(const QStringList& filepath, std::unique_ptr<u8[]>& filedata,
                                   u32& filelen, QString& errorstr)
 {
     appliedPatches.clear();
+    patchInfo = PatchLoadInfo {};
+    patchInfo.Source = "none";
+
     loadPatches();
 
     if (!patchList || !patchList->Exists)
     {
         applyAutoDiscoveredPatch(filepath, filedata, filelen);
+
+        if (appliedPatches.empty())
+            osdAddMessage(0, "Patch: none");
+
         return true;
+    }
+
+    patchInfo.Source = "list";
+    patchInfo.ListExists = true;
+    patchInfo.ListPath = QString::fromStdString(patchList->Filename());
+    patchInfo.AutoDiscoverySkipped = true;
+    patchInfo.TotalEntries = (int)patchList->Entries().size();
+
+    Log(LogLevel::Info, "[Patch] list present, auto-discovery skipped: \"%s\" (%d entries)\n",
+        patchList->Filename().c_str(), patchInfo.TotalEntries);
+
+    // Warn when the list was written for a different ROM revision.
+    if (patchList->HasRomInfo && filedata != nullptr && filelen >= 0x200)
+    {
+        u32 gamecode = 0;
+        memcpy(&gamecode, &filedata[0x0C], sizeof(gamecode));
+
+        const u32 headercrc = ~CRC32(filedata.get(), 0x200, 0);
+
+        if (gamecode != patchList->RomGameCode || filelen != patchList->RomSize ||
+            headercrc != patchList->RomCrc32)
+        {
+            patchInfo.IdentityMismatch = true;
+
+            Log(LogLevel::Warn,
+                "[Patch] list \"%s\" was written for another ROM (gamecode %08X, size %u, header crc %08X; "
+                "current ROM %08X, %u, %08X)\n",
+                patchList->Filename().c_str(), patchList->RomGameCode, patchList->RomSize, patchList->RomCrc32,
+                gamecode, filelen, headercrc);
+
+            osdAddMessage(0xFFC040, "Patch list: ROM mismatch");
+        }
     }
 
     const bool strict = localCfg.GetBool("RomPatch.Strict");
@@ -2035,30 +2112,74 @@ bool EmuInstance::applyRomPatches(const QStringList& filepath, std::unique_ptr<u
         if (!entry.Enabled)
             continue;
 
+        patchInfo.EnabledEntries++;
+
         std::string path = resolvePatchPath(entry);
 
         AppliedRomPatch applied;
-        if (!applyPatchFile(path, filedata, filelen, applied, errorstr))
+        QString failure;
+        if (!applyPatchFile(path, filedata, filelen, applied, failure))
         {
+            if (FileExists(path))
+                patchInfo.Failures << QString("%1. %2: %3").arg(index).arg(QString::fromStdString(path), failure);
+            else
+                patchInfo.Failures << QString("%1. %2: not found (tried: %3)")
+                                          .arg(index)
+                                          .arg(QString::fromStdString(path), describePatchPathCandidates(entry));
+
+            patchInfo.FailedEntries++;
+
             Log(LogLevel::Error, "[Patch] entry %d (%s) was not applied: %s\n",
-                index, path.c_str(), errorstr.toStdString().c_str());
+                index, path.c_str(), failure.toStdString().c_str());
 
             osdAddMessage(0xFFA0A0, "Patch failed: entry %d", index);
 
-            if (strict)
-                return false;
-
-            errorstr.clear();
+            // Keep going so every failing entry is reported at once.
             continue;
         }
 
         appliedPatches.push_back(applied);
     }
 
+    if (patchInfo.FailedEntries > 0 && strict)
+    {
+        errorstr = QString("The patch list could not be applied:\n\n%1").arg(patchInfo.Failures.join('\n'));
+        return false;
+    }
+
     if (appliedPatches.empty())
-        Log(LogLevel::Info, "[Patch] none\n");
+    {
+        if (patchInfo.TotalEntries == 0)
+        {
+            Log(LogLevel::Info, "[Patch] list present but empty\n");
+            osdAddMessage(0, "Patch list is empty");
+        }
+        else if (patchInfo.EnabledEntries == 0)
+        {
+            Log(LogLevel::Info, "[Patch] list present, 0 entries enabled\n");
+            osdAddMessage(0xFFC040, "Patch list: 0 enabled");
+        }
+        else
+        {
+            Log(LogLevel::Info, "[Patch] none applied\n");
+            osdAddMessage(0, "Patch: none");
+        }
+    }
     else
-        osdAddMessage(0, "%d patch(es) applied", (int)appliedPatches.size());
+    {
+        QString formats;
+        for (const auto& applied : appliedPatches)
+        {
+            if (!formats.isEmpty())
+                formats += ", ";
+
+            formats += QString::fromLatin1(Patch::FormatName(applied.Format));
+        }
+
+        osdAddMessage(0, "%d patch%s applied (%s)",
+                      (int)appliedPatches.size(), appliedPatches.size() == 1 ? "" : "es",
+                      formats.toStdString().c_str());
+    }
 
     return true;
 }
@@ -2141,6 +2262,7 @@ void EmuInstance::applyAutoDiscoveredPatch(const QStringList& filepath, std::uni
             }
 
             appliedPatches.push_back(applied);
+            patchInfo.Source = "auto";
 
             osdAddMessage(0, "Patch applied: %s%s", name.c_str(), suffix);
             return;
@@ -2148,6 +2270,85 @@ void EmuInstance::applyAutoDiscoveredPatch(const QStringList& filepath, std::uni
     }
 
     Log(LogLevel::Info, "[Patch] none\n");
+}
+
+// Builds the text copied by Help > Copy patch diagnostics.
+QString EmuInstance::buildPatchDiagnostics() const
+{
+    QString out;
+
+    out += "melonDS patch diagnostics\n";
+    out += "=========================\n\n";
+
+    out += QString("ROM: %1\n").arg(lastROMFile.isEmpty() ? QString("(none)") : lastROMFile.join('|'));
+
+    if (nds)
+    {
+        if (auto cart = nds->NDSCartSlot.GetCart())
+        {
+            const auto& header = cart->GetHeader();
+
+            out += QString("Title: %1\n").arg(QString::fromLatin1(header.GameTitle, 12).trimmed());
+            out += QString("Game code: %1\n").arg(QString::fromLatin1(header.GameCode, 4));
+            out += QString::asprintf("Original size: %u bytes\n", originalROMLength);
+
+            if (originalCrcValid)
+                out += QString::asprintf("Original header CRC32: 0x%08X\n", originalHeaderCrc32);
+            else
+                out += "Original header CRC32: unknown\n";
+
+            out += QString::asprintf("Loaded cart checksum: 0x%08X\n", cart->Checksum());
+        }
+    }
+
+    out += "\n";
+    out += QString("Patch source: %1\n").arg(patchInfo.Source);
+
+    if (patchInfo.ListExists)
+    {
+        out += QString("Patch list: %1\n").arg(patchInfo.ListPath);
+        out += QString::asprintf("Entries: %d total, %d enabled, %d failed\n",
+                                 patchInfo.TotalEntries, patchInfo.EnabledEntries, patchInfo.FailedEntries);
+
+        if (patchInfo.IdentityMismatch)
+            out += "Warning: the list was written for a different ROM.\n";
+    }
+
+    if (!appliedPatches.empty())
+    {
+        out += "\nApplied patches (in order):\n";
+
+        int index = 0;
+        for (const auto& applied : appliedPatches)
+        {
+            index++;
+            out += QString::asprintf("  %d. %s (%s)  %u -> %u bytes, crc32 0x%08X\n",
+                                     index, applied.Path.c_str(),
+                                     melonDS::Patch::FormatName(applied.Format),
+                                     applied.SrcLength, applied.DstLength, applied.DstCrc32);
+        }
+    }
+
+    if (!patchInfo.Failures.isEmpty())
+    {
+        out += "\nFailures:\n";
+        for (const auto& failure : patchInfo.Failures)
+            out += "  " + failure + "\n";
+    }
+
+    out += "\nLog file: ";
+    out += melonDS::Platform::LogFileIsEnabled()
+               ? QString::fromUtf8(melonDS::Platform::LogFileGetPath())
+               : QString("(disabled)");
+    out += "\n";
+
+    return out;
+}
+
+void EmuInstance::setLogToFileEnabled(bool enabled)
+{
+    localCfg.SetBool("Emu.LogToFile", enabled);
+    melonDS::Platform::LogFileSetEnabled(enabled);
 }
 
 bool EmuInstance::reloadROM(QString& errorstr)
