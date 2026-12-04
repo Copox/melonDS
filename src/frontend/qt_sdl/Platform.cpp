@@ -37,6 +37,7 @@
 #include "EmuInstance.h"
 #include "main.h"
 #include "CameraManager.h"
+#include "LogFile.h"
 #include "Net.h"
 #include "MPInterface.h"
 #include "SPI_Firmware.h"
@@ -297,10 +298,19 @@ void Log(LogLevel level, const char* fmt, ...)
     if (fmt == nullptr)
         return;
 
+    char message[2048];
     va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
     va_start(args, fmt);
     vprintf(fmt, args);
     va_end(args);
+
+    if (LogFileIsEnabled())
+        LogFileWrite((int)level, message);
 }
 
 Thread* Thread_Create(std::function<void()> func)
