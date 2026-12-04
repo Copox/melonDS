@@ -84,6 +84,8 @@ public:
         msg_ImportSavefile,
 
         msg_EnableCheats,
+
+        msg_ReloadROM,
     };
 
     struct Message
@@ -115,6 +117,7 @@ public:
 
     int bootROM(const QStringList& filename, QString& errorstr);
     int bootFirmware(QString& errorstr);
+    int reloadROM(QString& errorstr);
     int insertCart(const QStringList& filename, bool gba, QString& errorstr);
     void ejectCart(bool gba);
     int insertGBAAddon(int type, QString& errorstr);
