@@ -13,6 +13,8 @@ set(SOURCES_QT_SDL
     EmuThread.cpp
     CheatImportDialog.cpp
     CheatsDialog.cpp
+    LogFile.cpp
+    LogFile.h
     RomPatchDialog.cpp
     RomPatchDialog.h
     Config.cpp
