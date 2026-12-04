@@ -45,6 +45,12 @@ struct RomPatchEntry
     u32 OutCrc = 0;
     bool HasInCrc = false;
     bool HasOutCrc = false;
+
+    /// Size and CRC32 of the patch file itself, recorded when the entry was
+    /// validated. Only used to notice that the file changed underneath us.
+    u32 PatchSize = 0;
+    u32 PatchCrc32 = 0;
+    bool HasFileInfo = false;
 };
 
 /// A patch that was actually applied while loading a ROM.
