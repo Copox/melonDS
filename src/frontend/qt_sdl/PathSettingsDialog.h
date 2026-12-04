@@ -54,6 +54,7 @@ public:
     }
 
     static bool needsReset;
+    static bool needsReload;
 
 private slots:
     void done(int r);
@@ -61,6 +62,7 @@ private slots:
     void on_btnSaveFileBrowse_clicked();
     void on_btnSavestateBrowse_clicked();
     void on_btnCheatFileBrowse_clicked();
+    void on_btnPatchListBrowse_clicked();
 
 private:
     Ui::PathSettingsDialog* ui;
