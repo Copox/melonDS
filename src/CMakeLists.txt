@@ -7,6 +7,8 @@ add_library(core STATIC
     ARDatabaseDAT.cpp
     AREngine.cpp
     ARM.cpp
+    RomPatchList.cpp
+    RomPatchList.h
     ARM_InstrTable.h
     ARMInterpreter.cpp
     ARMInterpreter_ALU.cpp
