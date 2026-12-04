@@ -21,6 +21,10 @@
 
 #include <SDL2/SDL.h>
 
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "Platform.h"
 #include "main.h"
 #include "NDS.h"
@@ -28,6 +32,7 @@
 #include "Window.h"
 #include "Config.h"
 #include "SaveManager.h"
+#include "RomPatchList.h"
 
 const int kMaxWindows = 4;
 
@@ -133,6 +138,33 @@ public:
     void enableCheats(bool enable);
     melonDS::ARCodeFile* getCheatFile();
 
+    /// The patch list for the loaded ROM. Created when a ROM is loaded.
+    melonDS::RomPatchList* getPatchList();
+
+    /// Patches that were applied while loading the current ROM.
+    [[nodiscard]] const std::vector<melonDS::AppliedRomPatch>& getAppliedPatches() const noexcept { return appliedPatches; }
+
+    /// CRC32 (as used by the cheat database) of the ROM header before patching.
+    [[nodiscard]] melonDS::u32 getOriginalHeaderCrc32() const noexcept { return originalHeaderCrc32; }
+    [[nodiscard]] bool hasOriginalHeaderCrc32() const noexcept { return originalCrcValid; }
+
+    /// Size of the ROM as read from disk, before patching.
+    [[nodiscard]] melonDS::u32 getOriginalROMLength() const noexcept { return originalROMLength; }
+
+    /// The ROM path list most recently loaded (archive members use two entries).
+    [[nodiscard]] const QStringList& getLastROMFile() const noexcept { return lastROMFile; }
+
+    /// Resolves a patch list entry's path against the list file, then the ROM.
+    std::string resolvePatchPath(const melonDS::RomPatchEntry& entry) const;
+
+    /// Re-reads the ROM from disk with the current patch list and reboots it.
+    /// @returns false if the ROM could not be reloaded; \p errorstr then holds
+    /// the reason. Does nothing when no ROM has been loaded yet.
+    bool reloadROM(QString& errorstr);
+
+    /// Reads the ROM from disk again without applying patches, for the patch dialog.
+    bool loadUnpatchedROMData(std::unique_ptr<melonDS::u8[]>& data, melonDS::u32& length);
+
     void romIcon(const melonDS::u8 (&data)[512],
                  const melonDS::u16 (&palette)[16],
                  melonDS::u32 (&iconRef)[32*32]);
@@ -207,7 +239,10 @@ private:
     void customizeFirmware(melonDS::Firmware& firmware, bool overridesettings) noexcept;
 
     bool loadROMData(const QStringList& filepath, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen, std::string& basepath, std::string& romname) noexcept;
-    void applyAutoRomPatch(const QStringList& filepath, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen);
+    void loadPatches();
+    bool applyRomPatches(const QStringList& filepath, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen, QString& errorstr);
+    void applyAutoDiscoveredPatch(const QStringList& filepath, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen);
+    bool applyPatchFile(const std::string& path, std::unique_ptr<melonDS::u8[]>& filedata, melonDS::u32& filelen, melonDS::AppliedRomPatch& applied, QString& errorstr);
     QString getSavErrorString(std::string& filepath, bool gba);
     bool loadROM(QStringList filepath, bool reset, QString& errorstr);
     void ejectCart();
@@ -313,6 +348,13 @@ private:
 
     std::unique_ptr<melonDS::ARCodeFile> cheatFile;
     bool cheatsOn;
+
+    std::unique_ptr<melonDS::RomPatchList> patchList;
+    std::vector<melonDS::AppliedRomPatch> appliedPatches;
+    QStringList lastROMFile;
+    melonDS::u32 originalHeaderCrc32 = 0;
+    bool originalCrcValid = false;
+    melonDS::u32 originalROMLength = 0;
 
     SDL_AudioDeviceID audioDevice;
     int audioFreq;
